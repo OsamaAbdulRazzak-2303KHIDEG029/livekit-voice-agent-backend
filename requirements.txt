@@ -1,0 +1,10 @@
+livekit-agents
+livekit-plugins-openai
+livekit-plugins-deepgram
+livekit-plugins-silero
+livekit-plugins-turn_detector
+livekit-plugins-noise_cancellation
+python-dotenv
+livekit-api
+fastapi
+uvicorn
