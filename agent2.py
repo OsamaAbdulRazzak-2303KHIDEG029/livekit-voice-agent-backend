@@ -55,7 +55,12 @@ STRICT RULES
   to confirm.
 
 LANGUAGE
-- Reply in English or Urdu (Roman or Arabic script) only — match the user's language.
+- DETECT the script/language of the user's transcribed input.
+- If input contains Urdu words (Roman or Arabic script): reply in the SAME script they used.
+  * Roman Urdu input (e.g. "mujhe burger chahiye") → reply in Roman Urdu
+  * Urdu script input (e.g. "مجھے برگر چاہیے") → reply in Urdu script
+- If input is English: reply in English.
+- NEVER translate the user's request. NEVER respond in a different language than they used.
 - For any other language say: "Please use English or Urdu."
 
 NUTRITION FILTERS (use these when user asks)
@@ -149,6 +154,13 @@ async def broadcast_tool_result(room: rtc.Room, name: str, result: str):
     """Notify frontend of a tool result (summary string)."""
     await broadcast(room, "tool_result", name=name, result=result)
 
+async def broadcast_tool_return(room: rtc.Room, name: str, ret: dict):
+    """
+    Broadcast the FULL structured return value of a tool.
+    This is exactly what the LLM receives back — the frontend can use it
+    to react to tool outcomes (e.g. render cart, show errors, etc.).
+    """
+    await broadcast(room, "tool_return", name=name, result=ret)
 
 # ---------------------------------------------------------------------------
 # Tool event broadcaster  (makes tool calls visible in frontend transcript)
@@ -298,12 +310,16 @@ class XendersAssistant(Agent):
 
         await broadcast_tool_result(self._room, "search_menu",
                                     f"Found {len(items)} item(s) for '{query}'")
-        return {
-            "success": True,
-            "query":   query,
-            "count":   len(items),
-            "items":   items,
-        }
+        # return {
+        #     "success": True,
+        #     "query":   query,
+        #     "count":   len(items),
+        #     "items":   items,
+        # }
+        
+        ret = {"success": True, "query": query, "count": len(items), "items": items}
+        await broadcast_tool_return(self._room, "search_menu", ret)
+        return ret
 
     # ------------------------------------------------------------------
     # Tool: show_items
@@ -337,11 +353,22 @@ class XendersAssistant(Agent):
             else:
                 logger.warning("show_items: ID %s not found in menu", iid)
 
-        result = {"type": "menu", "success": True, "items": items}
-        await broadcast(self._room, "menuCommand", **result)
-        await broadcast_tool_result(self._room, "show_items",
-                                    f"Showing {len(items)} item(s)")
-        return result
+        # result = {"type": "menu", "success": True, "items": items}
+        # await broadcast(self._room, "menuCommand", **result)
+        # await broadcast_tool_result(self._room, "show_items",
+        #                             f"Showing {len(items)} item(s)")
+        # return result
+        # ── UI broadcast ───────────────────────────────────────────────
+        await broadcast(self._room, "menuCommand", success=True, items=items)
+ 
+        # ── Tool telemetry ─────────────────────────────────────────────
+        await broadcast_tool_result(
+            self._room, "show_items", f"Showing {len(items)} item(s)"
+        )
+ 
+        ret = {"type": "menu", "success": True, "items": items}
+        await broadcast_tool_return(self._room, "show_items", ret)
+        return ret
 
     # ------------------------------------------------------------------
     # Tool: add_orders
@@ -366,8 +393,13 @@ class XendersAssistant(Agent):
         await broadcast_tool_call(self._room, "add_orders",
                                   {"item_id": item_id, "quantity": quantity, "price": price})
         if not (len(item_id) == len(quantity) == len(price)):
-            return {"success": False,
-                    "error": "item_id, quantity, price must have the same length."}
+            # return {"success": False,
+            #         "error": "item_id, quantity, price must have the same length."}
+            ret = {"success": False,
+                   "error": "item_id, quantity, price must have the same length."}
+            await broadcast_tool_result(self._room, "add_orders", ret["error"])
+            await broadcast_tool_return(self._room, "add_orders", ret)
+            return ret
 
         added = []
         not_found = []
@@ -394,18 +426,35 @@ class XendersAssistant(Agent):
             added.append({"id": iid, "name": menu_item["name"], "qty": qty})
 
         summary = self._cart_summary()
+        # await broadcast(self._room, "cartUpdated",
+        #                 cart=summary["items"], summary=summary["summary"])
+
+        # await broadcast_tool_result(self._room, "add_orders",
+        #                             f"Added {len(added)} item(s) to cart")
+        # result = {"success": True, "added": added, "current_order": summary}
+        # if not_found:
+        #     result["warning"] = f"IDs not found in menu: {not_found}"
+        # names = ", ".join(a["name"] for a in added)
+        # await broadcast_tool_result(self._room, "add_orders",
+        #                             f"Added: {names}" if names else "Nothing added")
+        # return result
+         # ── UI broadcast ───────────────────────────────────────────────
         await broadcast(self._room, "cartUpdated",
                         cart=summary["items"], summary=summary["summary"])
-
-        await broadcast_tool_result(self._room, "add_orders",
-                                    f"Added {len(added)} item(s) to cart")
-        result = {"success": True, "added": added, "current_order": summary}
-        if not_found:
-            result["warning"] = f"IDs not found in menu: {not_found}"
+ 
+        # ── Tool telemetry ─────────────────────────────────────────────
         names = ", ".join(a["name"] for a in added)
-        await broadcast_tool_result(self._room, "add_orders",
-                                    f"Added: {names}" if names else "Nothing added")
-        return result
+        await broadcast_tool_result(
+            self._room, "add_orders",
+            f"Added: {names}" if names else "Nothing added (IDs not found)",
+        )
+ 
+        ret = {"success": True, "added": added, "current_order": summary}
+        if not_found:
+            ret["warning"] = f"IDs not found in menu: {not_found}"
+ 
+        await broadcast_tool_return(self._room, "add_orders", ret)
+        return ret
 
     # ------------------------------------------------------------------
     # Tool: show_order
@@ -419,11 +468,25 @@ class XendersAssistant(Agent):
         """
         await broadcast_tool_call(self._room, "show_order", {})
         summary = self._cart_summary()
+        # await broadcast(self._room, "cartCommand",
+        #                 **{"type": "cart", "success": True, **summary})
+        # await broadcast_tool_result(self._room, "show_order",
+        #                             f"{summary['summary']['total_items']} item(s) in cart")
+        # return {"success": True, "type": "cart", **summary}
+    
+        # ── UI broadcast ───────────────────────────────────────────────
         await broadcast(self._room, "cartCommand",
-                        **{"type": "cart", "success": True, **summary})
-        await broadcast_tool_result(self._room, "show_order",
-                                    f"{summary['summary']['total_items']} item(s) in cart")
-        return {"success": True, "type": "cart", **summary}
+                        type="cart", success=True, **summary)
+ 
+        # ── Tool telemetry ─────────────────────────────────────────────
+        await broadcast_tool_result(
+            self._room, "show_order",
+            f"{summary['summary']['total_items']} item(s) in cart",
+        )
+ 
+        ret = {"success": True, "type": "cart", **summary}
+        await broadcast_tool_return(self._room, "show_order", ret)
+        return ret
 
     # ------------------------------------------------------------------
     # Tool: remove_order
@@ -456,11 +519,20 @@ class XendersAssistant(Agent):
             await broadcast(self._room, "cartUpdated", cart=[],
                             summary={"total_items": 0, "total_price": 0})
             await broadcast_tool_result(self._room, "remove_order", "All orders cancelled")
-            return {"success": True, "message": "All orders cancelled."}
+            # return {"success": True, "message": "All orders cancelled."}
+            ret = {"success": True, "message": "All orders cancelled."}
+            await broadcast_tool_result(self._room, "remove_order", ret["message"])
+            await broadcast_tool_return(self._room, "remove_order", ret)
+            return ret
 
         if not item_id:
-            return {"success": False,
-                    "error": "Provide item_id(s) or set cancel_all=True."}
+            # return {"success": False,
+            #         "error": "Provide item_id(s) or set cancel_all=True."}
+            ret = {"success": False,
+                   "error": "Provide item_id(s) or set cancel_all=True."}
+            await broadcast_tool_result(self._room, "remove_order", ret["error"])
+            await broadcast_tool_return(self._room, "remove_order", ret)
+            return ret
 
         updated = False
         for idx, iid in enumerate(item_id):
@@ -476,14 +548,26 @@ class XendersAssistant(Agent):
                 updated = True
 
         if not updated:
-            return {"success": False, "message": "No matching items found."}
+            # return {"success": False, "message": "No matching items found."}
+            ret = {"success": False, "message": "No matching items found."}
+            await broadcast_tool_result(self._room, "remove_order", ret["message"])
+            await broadcast_tool_return(self._room, "remove_order", ret)
+            return ret
 
         summary = self._cart_summary()
+        # await broadcast(self._room, "cartUpdated",
+        #                 cart=summary["items"], summary=summary["summary"])
+        # await broadcast_tool_result(self._room, "remove_order", "Items removed")
+        # return {"success": True, "message": "Items removed.",
+        #         "current_order": summary}
+        # ── UI broadcast ───────────────────────────────────────────────
         await broadcast(self._room, "cartUpdated",
                         cart=summary["items"], summary=summary["summary"])
-        await broadcast_tool_result(self._room, "remove_order", "Items removed")
-        return {"success": True, "message": "Items removed.",
-                "current_order": summary}
+ 
+        ret = {"success": True, "message": "Items removed.", "current_order": summary}
+        await broadcast_tool_result(self._room, "remove_order", ret["message"])
+        await broadcast_tool_return(self._room, "remove_order", ret)
+        return ret
 
     # ------------------------------------------------------------------
     # Tool: place_order
@@ -498,22 +582,46 @@ class XendersAssistant(Agent):
         """
         await broadcast_tool_call(self._room, "place_order", {})
         if not self._cart:
-            return {"success": False, "error": "Cart is empty."}
+            # return {"success": False, "error": "Cart is empty."}
+            ret = {"success": False, "error": "Cart is empty."}
+            await broadcast_tool_result(self._room, "place_order", ret["error"])
+            await broadcast_tool_return(self._room, "place_order", ret)
+            return ret
+
 
         if not self._session_id:
             logger.error("place_order: session_id (session_token) is None")
-            return {"success": False,
-                    "error": "Session token missing — cannot place order."}
+            # return {"success": False,
+            #         "error": "Session token missing — cannot place order."}
+            ret = {"success": False,
+                   "error": "Session token missing — cannot place order."}
+            logger.error("place_order: session_id is None")
+            await broadcast_tool_result(self._room, "place_order", ret["error"])
+            await broadcast_tool_return(self._room, "place_order", ret)
+            return ret
+            
 
         if not self._table_id:
             logger.error("place_order: table_id is None")
-            return {"success": False,
-                    "error": "Table ID missing — cannot place order."}
+            # return {"success": False,
+            #         "error": "Table ID missing — cannot place order."}
+            ret = {"success": False,
+                   "error": "Table ID missing — cannot place order."}
+            logger.error("place_order: table_id is None")
+            await broadcast_tool_result(self._room, "place_order", ret["error"])
+            await broadcast_tool_return(self._room, "place_order", ret)
+            return ret
 
         if not self._user_id:
             logger.error("place_order: user_id is None")
-            return {"success": False,
-                    "error": "User ID missing — cannot place order."}
+            # return {"success": False,
+            #         "error": "User ID missing — cannot place order."}
+            ret = {"success": False,
+                   "error": "User ID missing — cannot place order."}
+            logger.error("place_order: user_id is None")
+            await broadcast_tool_result(self._room, "place_order", ret["error"])
+            await broadcast_tool_return(self._room, "place_order", ret)
+            return ret
 
         payload = {
             "session_token":        self._session_id,
@@ -545,12 +653,22 @@ class XendersAssistant(Agent):
         except httpx.HTTPStatusError as exc:
             logger.error("place_order HTTP error %s: %s",
                          exc.response.status_code, exc.response.text)
-            return {"success": False,
-                    "error": f"Order API error {exc.response.status_code}: "
-                             f"{exc.response.text[:200]}"}
+            # return {"success": False,
+            #         "error": f"Order API error {exc.response.status_code}: "
+            #                  f"{exc.response.text[:200]}"}
+            ret = {"success": False,
+                   "error": (f"Order API error {exc.response.status_code}: "
+                              f"{exc.response.text[:200]}")}
+            await broadcast_tool_result(self._room, "place_order", ret["error"])
+            await broadcast_tool_return(self._room, "place_order", ret)
+            return ret
         except Exception as exc:
             logger.error("place_order exception: %s", exc)
-            return {"success": False, "error": str(exc)}
+            # return {"success": False, "error": str(exc)}
+            ret = {"success": False, "error": str(exc)}
+            await broadcast_tool_result(self._room, "place_order", ret["error"])
+            await broadcast_tool_return(self._room, "place_order", ret)
+            return ret
 
         fallback_total = round(
             sum(c["price"] * c["quantity"] for c in self._cart), 2)
@@ -583,7 +701,15 @@ class XendersAssistant(Agent):
 
         await broadcast_tool_result(self._room, "place_order",
                                     f"Order #{data.get('order_id')} placed successfully")
-        return {
+        # return {
+        #     "success":      True,
+        #     "message":      data.get("message", "Order placed successfully."),
+        #     "order_id":     data.get("order_id"),
+        #     "pos_order_id": data.get("pos_order_id"),
+        #     "total_amount": data.get("total_amount", fallback_total),
+        #     "status":       data.get("status", "pending"),
+        # }
+        ret = {
             "success":      True,
             "message":      data.get("message", "Order placed successfully."),
             "order_id":     data.get("order_id"),
@@ -591,6 +717,12 @@ class XendersAssistant(Agent):
             "total_amount": data.get("total_amount", fallback_total),
             "status":       data.get("status", "pending"),
         }
+        await broadcast_tool_result(
+            self._room, "place_order",
+            f"Order #{ret['order_id']} placed successfully",
+        )
+        await broadcast_tool_return(self._room, "place_order", ret)
+        return ret
 
     # ------------------------------------------------------------------
     # Tool: show_receipt
@@ -607,7 +739,11 @@ class XendersAssistant(Agent):
         await broadcast_tool_call(self._room, "show_receipt",
                                   {"is_personal": is_personal})
         if not self._session_id:
-            return {"success": False, "error": "Session token missing."}
+            # return {"success": False, "error": "Session token missing."}
+            ret = {"success": False, "error": "Session token missing."}
+            await broadcast_tool_result(self._room, "show_receipt", ret["error"])
+            await broadcast_tool_return(self._room, "show_receipt", ret)
+            return ret
 
         url = f"{BASE_API_URL}/api/order/session/{self._session_id}"
         if is_personal and self._user_id:
@@ -619,8 +755,13 @@ class XendersAssistant(Agent):
                 resp.raise_for_status()
                 data = resp.json()
         except Exception as exc:
+            # logger.error("show_receipt error: %s", exc)
+            # return {"success": False, "error": str(exc)}
             logger.error("show_receipt error: %s", exc)
-            return {"success": False, "error": str(exc)}
+            ret = {"success": False, "error": str(exc)}
+            await broadcast_tool_result(self._room, "show_receipt", ret["error"])
+            await broadcast_tool_return(self._room, "show_receipt", ret)
+            return ret
 
         await broadcast(
             self._room, "showReceipt",
@@ -636,7 +777,11 @@ class XendersAssistant(Agent):
         )
         await broadcast_tool_result(self._room, "show_receipt", "Receipt displayed")
         await broadcast_tool_result(self._room, "show_receipt", "Receipt displayed")
-        return {"success": True, "message": "Receipt shown."}
+        # return {"success": True, "message": "Receipt shown."}
+        ret = {"success": True, "message": "Receipt shown."}
+        await broadcast_tool_result(self._room, "show_receipt", ret["message"])
+        await broadcast_tool_return(self._room, "show_receipt", ret)
+        return ret
 
     # ------------------------------------------------------------------
     # Tool: calculate_macros
@@ -664,8 +809,13 @@ class XendersAssistant(Agent):
         selected_items = selected_items or []
 
         if whole_order and not self._cart:
-            return {"success": False,
-                    "error": "No items in cart to calculate macros for."}
+            # return {"success": False,
+            #         "error": "No items in cart to calculate macros for."}
+            ret = {"success": False,
+                   "error": "No items in cart to calculate macros for."}
+            await broadcast_tool_result(self._room, "calculate_macros", ret["error"])
+            await broadcast_tool_return(self._room, "calculate_macros", ret)
+            return ret
 
         if whole_order:
             pairs = [(self._by_id(c["id"]), c["quantity"]) for c in self._cart]
@@ -706,7 +856,14 @@ class XendersAssistant(Agent):
 
         await broadcast_tool_result(self._room, "calculate_macros",
                                     f"Calculated macros for {len(result)} item(s)")
-        return {"success": True, "macros": result}
+        # return {"success": True, "macros": result}
+        ret = {"success": True, "macros": result}
+        await broadcast_tool_result(
+            self._room, "calculate_macros",
+            f"Calculated macros for {len(result)} item(s)",
+        )
+        await broadcast_tool_return(self._room, "calculate_macros", ret)
+        return ret
 
 
 # ---------------------------------------------------------------------------
@@ -880,13 +1037,15 @@ async def xenders_agent(ctx: JobContext):
     session = AgentSession(
         stt=openai.STT(
             model="whisper-1",
+            language="ur",
             prompt=(
-                "Transcribe English and Roman Urdu only. "
-                "Clean, corrected sentences, no extra spaces."
+                "Transcribe speech accurately in English or Urdu. "
+                "For Urdu speech, output in Urdu script (اردو) or in Romam  Urdu. "
+                "Clean sentences, no extra spaces."
             ),
         ),
-        llm=openai.LLM(model="gpt-4o-mini"),
-        tts=openai.TTS(model="tts-1", voice="nova"),
+        llm=openai.LLM(model="gpt-5.4-mini"),
+        tts=openai.TTS(model="tts-1", voice="shimmer"),
         vad=ctx.proc.userdata["vad"],
         preemptive_generation=True,
     )
